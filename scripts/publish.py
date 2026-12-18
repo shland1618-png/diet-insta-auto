@@ -1,0 +1,102 @@
+"""승인된 게시물(posts/approved) 중 올릴 시간이 된 것을 인스타그램에 올립니다.
+GitHub Actions에서 실행됩니다. 필요한 비밀값: IG_USER_ID, IG_ACCESS_TOKEN
+"""
+import datetime as dt, json, os, pathlib, shutil, sys, time
+import urllib.parse, urllib.request, urllib.error
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOKEN = os.environ.get("IG_ACCESS_TOKEN", "").strip()
+# 인스타 로그인 토큰(IG...)은 graph.instagram.com, 페이스북 로그인 토큰(EAA...)은 graph.facebook.com
+HOST = "graph.facebook.com" if TOKEN.startswith("EAA") else "graph.instagram.com"
+API = f"https://{HOST}/v25.0"
+IG_ID = os.environ.get("IG_USER_ID", "").strip() or "me"
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
+DRY = os.environ.get("DRY_RUN") == "1"
+
+
+def call(path, method="POST", **params):
+    params["access_token"] = TOKEN
+    data = urllib.parse.urlencode(params).encode()
+    url = f"{API}/{path}"
+    if method == "GET":
+        req = urllib.request.Request(url + "?" + data.decode())
+    else:
+        req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace").replace(TOKEN, "***")
+        raise SystemExit(f"Instagram API 오류 {e.code} ({path}): {body}")
+
+
+def wait_ready(cid):
+    for _ in range(30):
+        st = call(cid, "GET", fields="status_code").get("status_code")
+        if st == "FINISHED":
+            return
+        if st in ("ERROR", "EXPIRED"):
+            raise SystemExit(f"컨테이너 {cid} 상태: {st}")
+        time.sleep(5)
+    raise SystemExit(f"컨테이너 {cid} 준비 시간 초과")
+
+
+def caption_of(post):
+    cap = post["caption"].strip()
+    if post.get("ad"):
+        cap = "[광고] " + cap
+    if post.get("hashtags"):
+        cap += "\n\n" + " ".join("#" + h.lstrip("#") for h in post["hashtags"])
+    return cap[:2200]
+
+
+def publish(post_dir):
+    post = json.loads((post_dir / "post.json").read_text(encoding="utf-8"))
+    imgs = sorted(post_dir.glob("slide_*.jpg"))
+    base = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/posts/approved/{post_dir.name}"
+    urls = [f"{base}/{p.name}" for p in imgs]
+    cap = caption_of(post)
+    print(f"올릴 글: {post_dir.name} / 이미지 {len(urls)}장")
+    if DRY:
+        print("\n".join(urls)); print(cap); return "dry-run"
+    if len(urls) == 1:
+        cid = call(f"{IG_ID}/media", image_url=urls[0], caption=cap)["id"]
+    else:
+        kids = []
+        for u in urls[:10]:
+            kids.append(call(f"{IG_ID}/media", image_url=u, is_carousel_item="true")["id"])
+        for k in kids:
+            wait_ready(k)
+        cid = call(f"{IG_ID}/media", media_type="CAROUSEL", children=",".join(kids), caption=cap)["id"]
+    wait_ready(cid)
+    return call(f"{IG_ID}/media_publish", creation_id=cid)["id"]
+
+
+def main():
+    now = dt.datetime.now(dt.timezone.utc)
+    due = []
+    for d in sorted((ROOT / "posts" / "approved").iterdir()):
+        f = d / "post.json"
+        if not f.exists():
+            continue
+        at = json.loads(f.read_text(encoding="utf-8")).get("publish_at")
+        if not at or dt.datetime.fromisoformat(at) <= now:
+            due.append(d)
+    if not due:
+        print("지금 올릴 게시물이 없어요."); return
+    d = due[0]  # 한 번에 하나씩만 올림
+    media_id = publish(d)
+    if DRY:
+        return
+    post = json.loads((d / "post.json").read_text(encoding="utf-8"))
+    post["published_media_id"] = media_id
+    post["published_at"] = now.isoformat()
+    (d / "post.json").write_text(json.dumps(post, ensure_ascii=False, indent=2), encoding="utf-8")
+    dest = ROOT / "posts" / "published" / d.name
+    shutil.move(str(d), str(dest))
+    print(f"올리기 완료: media id {media_id}")
+
+
+if __name__ == "__main__":
+    main()
