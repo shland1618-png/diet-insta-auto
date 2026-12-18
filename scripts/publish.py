@@ -32,17 +32,6 @@ def call(path, method="POST", **params):
         raise SystemExit(f"Instagram API 오류 {e.code} ({path}): {body}")
 
 
-def wait_ready(cid):
-    for _ in range(30):
-        st = call(cid, "GET", fields="status_code").get("status_code")
-        if st == "FINISHED":
-            return
-        if st in ("ERROR", "EXPIRED"):
-            raise SystemExit(f"컨테이너 {cid} 상태: {st}")
-        time.sleep(5)
-    raise SystemExit(f"컨테이너 {cid} 준비 시간 초과")
-
-
 def caption_of(post):
     cap = post["caption"].strip()
     if post.get("ad"):
@@ -52,29 +41,57 @@ def caption_of(post):
     return cap[:2200]
 
 
-def publish(post_dir):
-    post = json.loads((post_dir / "post.json").read_text(encoding="utf-8"))
-    imgs = sorted(post_dir.glob("slide_*.jpg"))
-    base = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/posts/{post_dir.parent.name}/{post_dir.name}"
-    urls = [f"{base}/{p.name}" for p in imgs]
-    cap = caption_of(post)
-    print(f"올릴 글: {post_dir.name} / 이미지 {len(urls)}장")
+def wait_ready(cid, tries=60):
+    for _ in range(tries):
+        st = call(cid, "GET", fields="status_code").get("status_code")
+        if st == "FINISHED":
+            return
+        if st in ("ERROR", "EXPIRED"):
+            raise SystemExit(f"컨테이너 {cid} 상태: {st}")
+        time.sleep(5)
+    raise SystemExit(f"컨테이너 {cid} 준비 시간 초과")
+
+
+def base_url(post_dir):
+    return f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/posts/{post_dir.parent.name}/{post_dir.name}"
+
+
+def make_carousel(post_dir, post):
+    urls = [f"{base_url(post_dir)}/{p.name}" for p in sorted(post_dir.glob("slide_*.jpg"))][:10]
+    print(f"카드뉴스: {post_dir.name} / 이미지 {len(urls)}장")
     if DRY:
-        print("\n".join(urls)); print(cap); return "dry-run"
+        print("\n".join(urls)); return None
     if len(urls) == 1:
-        cid = call(f"{IG_ID}/media", image_url=urls[0], caption=cap)["id"]
-    else:
-        kids = []
-        for u in urls[:10]:
-            kids.append(call(f"{IG_ID}/media", image_url=u, is_carousel_item="true")["id"])
-        for k in kids:
-            wait_ready(k)
-        cid = call(f"{IG_ID}/media", media_type="CAROUSEL", children=",".join(kids), caption=cap)["id"]
+        return call(f"{IG_ID}/media", image_url=urls[0], caption=caption_of(post))["id"]
+    kids = [call(f"{IG_ID}/media", image_url=u, is_carousel_item="true")["id"] for u in urls]
+    for k in kids:
+        wait_ready(k)
+    return call(f"{IG_ID}/media", media_type="CAROUSEL", children=",".join(kids), caption=caption_of(post))["id"]
+
+
+def make_reel(post_dir, post):
+    url = f"{base_url(post_dir)}/reel.mp4"
+    print(f"릴스: {post_dir.name} / {url}")
+    if DRY:
+        return None
+    return call(f"{IG_ID}/media", media_type="REELS", video_url=url,
+                caption=caption_of(post), share_to_feed="true")["id"]
+
+
+def publish(post_dir, kind):
+    post = json.loads((post_dir / "post.json").read_text(encoding="utf-8"))
+    cid = (make_reel if kind == "reel" else make_carousel)(post_dir, post)
+    if cid is None:
+        return "dry-run"
     wait_ready(cid)
     if CHECK:
-        print("연결 확인 완료: 토큰, 계정, 이미지 모두 정상이에요. (실제로 올리지는 않았어요)")
+        print(f"연결 확인 완료({kind}): 토큰, 계정, 파일 모두 정상이에요. (실제로 올리지는 않았어요)")
         return "check-only"
     return call(f"{IG_ID}/media_publish", creation_id=cid)["id"]
+
+
+def due_at(at, now):
+    return not at or dt.datetime.fromisoformat(at) <= now
 
 
 def main():
@@ -82,30 +99,42 @@ def main():
         cands = [p for st in ("pending", "approved") for p in sorted((ROOT / "posts" / st).iterdir()) if (p / "post.json").exists()]
         if not cands:
             print("확인할 게시물이 없어요."); return
-        d = cands[0]
-        publish(d); return
+        publish(cands[0], "carousel")
+        r = next((c for c in cands if (c / "reel.mp4").exists()), None)
+        if r:
+            publish(r, "reel")
+        return
     now = dt.datetime.now(dt.timezone.utc)
-    due = []
     for d in sorted((ROOT / "posts" / "approved").iterdir()):
         f = d / "post.json"
         if not f.exists():
             continue
-        at = json.loads(f.read_text(encoding="utf-8")).get("publish_at")
-        if not at or dt.datetime.fromisoformat(at) <= now:
-            due.append(d)
-    if not due:
-        print("지금 올릴 게시물이 없어요."); return
-    d = due[0]  # 한 번에 하나씩만 올림
-    media_id = publish(d)
-    if DRY:
+        post = json.loads(f.read_text(encoding="utf-8"))
+        reel = post.get("reel")
+        jobs = []
+        if reel and (d / "reel.mp4").exists() and not reel.get("published_media_id") and due_at(reel.get("publish_at"), now):
+            jobs.append("reel")
+        if not post.get("published_media_id") and due_at(post.get("publish_at"), now):
+            jobs.append("carousel")
+        if not jobs:
+            continue
+        kind = jobs[0]  # 한 번에 하나씩만 올림
+        media_id = publish(d, kind)
+        if DRY:
+            return
+        if kind == "reel":
+            post["reel"]["published_media_id"] = media_id
+            post["reel"]["published_at"] = now.isoformat()
+        else:
+            post["published_media_id"] = media_id
+            post["published_at"] = now.isoformat()
+        f.write_text(json.dumps(post, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"올리기 완료({kind}): media id {media_id}")
+        reel_done = not reel or not (d / "reel.mp4").exists() or post["reel"].get("published_media_id")
+        if post.get("published_media_id") and reel_done:
+            shutil.move(str(d), str(ROOT / "posts" / "published" / d.name))
         return
-    post = json.loads((d / "post.json").read_text(encoding="utf-8"))
-    post["published_media_id"] = media_id
-    post["published_at"] = now.isoformat()
-    (d / "post.json").write_text(json.dumps(post, ensure_ascii=False, indent=2), encoding="utf-8")
-    dest = ROOT / "posts" / "published" / d.name
-    shutil.move(str(d), str(dest))
-    print(f"올리기 완료: media id {media_id}")
+    print("지금 올릴 게시물이 없어요.")
 
 
 if __name__ == "__main__":
