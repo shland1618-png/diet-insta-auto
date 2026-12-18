@@ -79,7 +79,10 @@ def publish(post_dir):
 
 def main():
     if CHECK:
-        d = sorted(p for p in (ROOT / "posts" / "pending").iterdir() if (p / "post.json").exists())[0]
+        cands = [p for st in ("pending", "approved") for p in sorted((ROOT / "posts" / st).iterdir()) if (p / "post.json").exists()]
+        if not cands:
+            print("확인할 게시물이 없어요."); return
+        d = cands[0]
         publish(d); return
     now = dt.datetime.now(dt.timezone.utc)
     due = []
