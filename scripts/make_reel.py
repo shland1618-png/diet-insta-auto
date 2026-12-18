@@ -7,6 +7,8 @@ from PIL import Image, ImageDraw
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from render import THEMES, font  # noqa: E402
+from make_music import make as make_music  # noqa: E402
+import zlib
 
 W, H = 1080, 1920
 
@@ -33,11 +35,15 @@ def make(post_dir):
             lines += [f"file '{p}'", f"duration {dur}"]
         lines.append(f"file '{tmp / f'f{len(slides)-1:02d}.jpg'}'")
         (tmp / "list.txt").write_text("\n".join(lines))
+        total = 2.5 + 3.5 * (len(slides) - 1)
+        music = tmp / "music.wav"
+        make_music(str(music), zlib.crc32(post_dir.name.encode()) % 1000, total + 1)
         out = post_dir / "reel.mp4"
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", str(tmp / "list.txt"),
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-i", str(music),
+            "-af", f"volume=0.7,afade=t=out:st={total - 1.5}:d=1.5",
             "-vf", "fps=30,format=yuv420p", "-c:v", "libx264", "-profile:v", "high",
             "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "128k",
             "-shortest", "-movflags", "+faststart", str(out)], check=True)
