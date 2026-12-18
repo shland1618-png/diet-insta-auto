@@ -13,6 +13,7 @@ IG_ID = os.environ.get("IG_USER_ID", "").strip() or "me"
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 DRY = os.environ.get("DRY_RUN") == "1"
+CHECK = os.environ.get("CHECK_ONLY") == "1"  # 올리지 않고 연결만 확인
 
 
 def call(path, method="POST", **params):
@@ -54,7 +55,7 @@ def caption_of(post):
 def publish(post_dir):
     post = json.loads((post_dir / "post.json").read_text(encoding="utf-8"))
     imgs = sorted(post_dir.glob("slide_*.jpg"))
-    base = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/posts/approved/{post_dir.name}"
+    base = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/posts/{post_dir.parent.name}/{post_dir.name}"
     urls = [f"{base}/{p.name}" for p in imgs]
     cap = caption_of(post)
     print(f"올릴 글: {post_dir.name} / 이미지 {len(urls)}장")
@@ -70,10 +71,16 @@ def publish(post_dir):
             wait_ready(k)
         cid = call(f"{IG_ID}/media", media_type="CAROUSEL", children=",".join(kids), caption=cap)["id"]
     wait_ready(cid)
+    if CHECK:
+        print("연결 확인 완료: 토큰, 계정, 이미지 모두 정상이에요. (실제로 올리지는 않았어요)")
+        return "check-only"
     return call(f"{IG_ID}/media_publish", creation_id=cid)["id"]
 
 
 def main():
+    if CHECK:
+        d = sorted(p for p in (ROOT / "posts" / "pending").iterdir() if (p / "post.json").exists())[0]
+        publish(d); return
     now = dt.datetime.now(dt.timezone.utc)
     due = []
     for d in sorted((ROOT / "posts" / "approved").iterdir()):
