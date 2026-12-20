@@ -13,6 +13,7 @@ IG_ID = os.environ.get("IG_USER_ID", "").strip() or "me"
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 DRY = os.environ.get("DRY_RUN") == "1"
+SHARE_REEL = "false"  # 릴스는 피드(프로필 격자)에 안 보이고 릴스 탭·추천에만 노출
 CHECK = os.environ.get("CHECK_ONLY") == "1"  # 올리지 않고 연결만 확인
 
 
@@ -75,7 +76,7 @@ def make_reel(post_dir, post):
     if DRY:
         return None
     return call(f"{IG_ID}/media", media_type="REELS", video_url=url,
-                caption=caption_of(post), share_to_feed="true")["id"]
+                caption=caption_of(post), share_to_feed=SHARE_REEL)["id"]
 
 
 def publish(post_dir, kind):
